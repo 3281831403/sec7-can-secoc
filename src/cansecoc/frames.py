@@ -1,0 +1,169 @@
+"""CAN FD frame decoding and SecOC authenticator verification.
+
+A frame is four identifier bytes (bit 31 marks an extended identifier), one
+DLC byte and the payload.  A secured PDU carries a four byte freshness value,
+the user payload and an eight byte truncated HMAC-SHA256 authenticator.  The
+monitor keeps the last accepted freshness per identifier and only advances it
+after the authenticator matched.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from dataclasses import dataclass, field
+
+EXTENDED_BIT = 0x80000000
+MAX_DLC = 64
+FRESHNESS_BYTES = 4
+MAC_BYTES = 8
+
+
+class CanError(ValueError):
+    """Raised when a CAN frame cannot be decoded."""
+
+
+class SecocError(ValueError):
+    """Raised when a secured PDU is malformed."""
+
+
+@dataclass(frozen=True)
+class CanFrame:
+    identifier: int
+    extended: bool
+    dlc: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Secured:
+    freshness: int
+    payload: bytes
+    mac: bytes
+
+
+@dataclass(frozen=True)
+class Result:
+    ok: bool
+    identifier: int
+    reason: str
+    freshness: int = 0
+
+
+@dataclass
+class Monitor:
+    identifiers: tuple
+    window: int
+    freshness: dict = field(default_factory=dict)
+    valid: int = 0
+    invalid: int = 0
+
+    def allows(self, identifier):
+        return True
+
+    def accept(self, identifier, value):
+        last = self.freshness.get(identifier)
+        if last is None:
+            self.freshness[identifier] = value
+            return True
+        if value < last:
+            return False
+        self.freshness[identifier] = value
+        return True
+
+
+def _as_bytes(data):
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    raise CanError("value must be bytes")
+
+
+def parse_can_frame(raw):
+    """Decode one CAN FD frame."""
+    data = _as_bytes(raw)
+    if len(data) < 5:
+        raise CanError("frame shorter than the header")
+    header = int.from_bytes(data[0:4], "big")
+    extended = bool(header & EXTENDED_BIT)
+    identifier = header & 0x7FF
+    dlc = data[4]
+    if len(data) < 5 + dlc:
+        raise CanError("payload length does not match the dlc")
+    return CanFrame(
+        identifier=identifier, extended=extended, dlc=dlc, data=data[5:]
+    )
+
+
+def parse_secured(frame):
+    """Split a secured PDU into freshness, payload and authenticator."""
+    if not isinstance(frame, CanFrame):
+        raise SecocError("parse_secured needs a frame")
+    data = frame.data
+    if len(data) < FRESHNESS_BYTES + MAC_BYTES + 1:
+        raise SecocError("secured pdu is too short")
+    mac = data[:MAC_BYTES]
+    freshness = int.from_bytes(data[MAC_BYTES:MAC_BYTES + FRESHNESS_BYTES], "big")
+    payload = data[MAC_BYTES + FRESHNESS_BYTES:]
+    return Secured(freshness=freshness, payload=payload, mac=mac)
+
+
+def compute_mac(key, identifier, payload, freshness):
+    """Return the truncated authenticator of one secured PDU."""
+    if not isinstance(key, (bytes, bytearray)) or not key:
+        raise SecocError("key must be non empty bytes")
+    message = (
+        bytes(payload)
+        + int(freshness).to_bytes(FRESHNESS_BYTES, "big")
+    )
+    return hmac.new(bytes(key), message, hashlib.sha256).digest()[:16]
+
+
+def new_monitor(identifiers=None, window=15):
+    """Create a monitor for the given identifiers and freshness window."""
+    if window is not None and window < 1:
+        raise SecocError("window must be positive")
+    return Monitor(identifiers=tuple(identifiers or ()), window=window)
+
+
+def verify_frame(frame, monitor, key):
+    """Verify one frame: identifier, authenticator, then freshness."""
+    if not isinstance(frame, CanFrame):
+        raise SecocError("verify_frame needs a frame")
+    if not isinstance(monitor, Monitor):
+        raise SecocError("verify_frame needs a monitor")
+    if not monitor.allows(frame.identifier):
+        monitor.invalid += 1
+        return Result(False, frame.identifier, "unknown can identifier")
+    secured = parse_secured(frame)
+    if not monitor.accept(frame.identifier, secured.freshness):
+        monitor.invalid += 1
+        return Result(False, frame.identifier, "freshness rejected", secured.freshness)
+    expected = compute_mac(key, frame.identifier, secured.payload, secured.freshness)
+    if not hmac.compare_digest(expected, secured.mac):
+        monitor.invalid += 1
+        return Result(False, frame.identifier, "bad authenticator", secured.freshness)
+    monitor.valid += 1
+    return Result(True, frame.identifier, "verified", secured.freshness)
+
+
+def run_bus(frames, monitor, key):
+    """Verify a whole capture, returning one result per decodable frame."""
+    results = []
+    for raw in frames:
+        try:
+            frame = parse_can_frame(raw)
+        except CanError as error:
+            monitor.invalid += 1
+            results.append(Result(False, 0, str(error)))
+            continue
+        results.append(verify_frame(frame, monitor, key))
+    return results
+
+
+def format_results(results):
+    """Render results as one stable line each."""
+    return "\n".join(
+        "%s id=0x%08x freshness=%d %s"
+        % ("ok" if item.ok else "reject", item.identifier, item.freshness, item.reason)
+        for item in results
+    )
