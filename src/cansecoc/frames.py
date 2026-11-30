@@ -14,6 +14,8 @@ import hmac
 from dataclasses import dataclass, field
 
 EXTENDED_BIT = 0x80000000
+STANDARD_MASK = 0x7FF
+EXTENDED_MASK = 0x1FFFFFFF
 MAX_DLC = 64
 FRESHNESS_BYTES = 4
 MAC_BYTES = 8
@@ -59,14 +61,21 @@ class Monitor:
     invalid: int = 0
 
     def allows(self, identifier):
+        return identifier in self.identifiers
+
+    def freshness_valid(self, identifier, value):
+        """Whether *value* is a strictly newer freshness within the window."""
+        last = self.freshness.get(identifier)
+        if last is None:
+            return True
+        if value <= last:
+            return False
+        if self.window is not None and value - last > self.window:
+            return False
         return True
 
     def accept(self, identifier, value):
-        last = self.freshness.get(identifier)
-        if last is None:
-            self.freshness[identifier] = value
-            return True
-        if value < last:
+        if not self.freshness_valid(identifier, value):
             return False
         self.freshness[identifier] = value
         return True
@@ -85,9 +94,14 @@ def parse_can_frame(raw):
         raise CanError("frame shorter than the header")
     header = int.from_bytes(data[0:4], "big")
     extended = bool(header & EXTENDED_BIT)
-    identifier = header & 0x7FF
+    if extended:
+        identifier = header & EXTENDED_MASK
+    else:
+        identifier = header & STANDARD_MASK
     dlc = data[4]
-    if len(data) < 5 + dlc:
+    if dlc > MAX_DLC:
+        raise CanError("dlc exceeds the maximum")
+    if len(data) - 5 != dlc:
         raise CanError("payload length does not match the dlc")
     return CanFrame(
         identifier=identifier, extended=extended, dlc=dlc, data=data[5:]
@@ -101,9 +115,9 @@ def parse_secured(frame):
     data = frame.data
     if len(data) < FRESHNESS_BYTES + MAC_BYTES + 1:
         raise SecocError("secured pdu is too short")
-    mac = data[:MAC_BYTES]
-    freshness = int.from_bytes(data[MAC_BYTES:MAC_BYTES + FRESHNESS_BYTES], "big")
-    payload = data[MAC_BYTES + FRESHNESS_BYTES:]
+    freshness = int.from_bytes(data[:FRESHNESS_BYTES], "big")
+    payload = data[FRESHNESS_BYTES:len(data) - MAC_BYTES]
+    mac = data[len(data) - MAC_BYTES:]
     return Secured(freshness=freshness, payload=payload, mac=mac)
 
 
@@ -112,10 +126,11 @@ def compute_mac(key, identifier, payload, freshness):
     if not isinstance(key, (bytes, bytearray)) or not key:
         raise SecocError("key must be non empty bytes")
     message = (
-        bytes(payload)
+        int(identifier).to_bytes(FRESHNESS_BYTES, "big")
+        + bytes(payload)
         + int(freshness).to_bytes(FRESHNESS_BYTES, "big")
     )
-    return hmac.new(bytes(key), message, hashlib.sha256).digest()[:16]
+    return hmac.new(bytes(key), message, hashlib.sha256).digest()[:MAC_BYTES]
 
 
 def new_monitor(identifiers=None, window=15):
@@ -134,14 +149,18 @@ def verify_frame(frame, monitor, key):
     if not monitor.allows(frame.identifier):
         monitor.invalid += 1
         return Result(False, frame.identifier, "unknown can identifier")
-    secured = parse_secured(frame)
-    if not monitor.accept(frame.identifier, secured.freshness):
+    try:
+        secured = parse_secured(frame)
+    except SecocError as error:
         monitor.invalid += 1
-        return Result(False, frame.identifier, "freshness rejected", secured.freshness)
+        return Result(False, frame.identifier, str(error))
     expected = compute_mac(key, frame.identifier, secured.payload, secured.freshness)
     if not hmac.compare_digest(expected, secured.mac):
         monitor.invalid += 1
         return Result(False, frame.identifier, "bad authenticator", secured.freshness)
+    if not monitor.accept(frame.identifier, secured.freshness):
+        monitor.invalid += 1
+        return Result(False, frame.identifier, "freshness rejected", secured.freshness)
     monitor.valid += 1
     return Result(True, frame.identifier, "verified", secured.freshness)
 
